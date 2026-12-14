@@ -286,6 +286,14 @@
 				bits = <1 7>;
 			};
 		};
+
+		/* PMK8350 hardware RTC (/dev/rtc0): required by QC-time-services (time_daemon) and wakealarms */
+		a73_rtc: rtc@6100 {
+			compatible = "qcom,pmk8350-rtc";
+			reg = <0x6100 0x6200>;
+			reg-names = "rtc", "alarm";
+			interrupts = <0x0 0x62 0x1 0x1>;
+		};
 	};
 
 	a73_pm7325: qcom,pm7325@1 {

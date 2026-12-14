@@ -55,7 +55,7 @@ GPU_BUSY_UP=${GPU_BUSY_UP:-75}
 AKD=$(cd "$HERE/../anykernel/a52boot" && pwd)
 UFDT_CHECK=$TOP/drivers612/realboot/tools/ufdt-host/check.sh
 
-NAME=${1:-aurora-v1.2}
+NAME=${1:-aurora-v1.3}
 OUT=${2:-$TOP/drivers612/realboot/out/a73-$NAME-ak}
 
 die() { printf "mk-a73-phase1-zip: %b\n" "$*" >&2; exit 1; }
@@ -289,6 +289,7 @@ fdtget "$K/vendor_boot.dtb" /soc/pinctrl@f000000/gw9558x_rst/mux pins >/dev/null
 [ "$(fdtget "$K/vendor_boot.dtb" /soc/qcom,qupv3_1_geni_se@ac0000/i2c@a80000/s2mu106-fuelgauge@3b compatible)" = "samsung,s2mu106-fuelgauge" ] || die "missing S2MU106 fuelgauge @ 0x3b"
 [ "$(fdtget "$K/vendor_boot.dtb" /soc/qcom,qupv3_1_geni_se@ac0000/i2c@a80000/usbpd-s2mu106@3c compatible)" = "s2mu106-usbpd" ] || die "missing S2MU106 USB-PD @ 0x3c"
 [ "$(fdtget "$K/vendor_boot.dtb" /soc/qcom,spmi@c440000/qcom,pmk8350@0/vadc@3100 compatible)" = "qcom,spmi-adc7" ] || die "missing PMK8350 VADC"
+[ "$(fdtget "$K/vendor_boot.dtb" /soc/qcom,spmi@c440000/qcom,pmk8350@0/rtc@6100 compatible)" = "qcom,pmk8350-rtc" ] || die "missing PMK8350 RTC (/dev/rtc0)"
 [ "$(fdtget "$K/vendor_boot.dtb" /soc/a52sxq-usb-extcon compatible)" = "samsung,a52sxq-usb-extcon" ] || die "missing /soc/a52sxq-usb-extcon"
 [ "$(fdtget "$K/vendor_boot.dtb" /soc/qcom,pmic_glink/qcom,battery_charger status)" = "disabled" ] || die "pmic_glink battery_charger must be disabled"
 [ "$(fdtget "$K/vendor_boot.dtb" /soc/qcom,qupv3_0_geni_se@9c0000/i2c@984000 status)" = "ok" ] || die "SE1 I2C (CS35L41 amps) not enabled"
@@ -366,7 +367,7 @@ echo "  dtbo.raw: $(stat -c %s "$K/dtbo.raw") bytes"
 
 # ---------------------------------------------------------------- 4. Vendor cmdline
 cat > "$K/vendor-cmdline.txt" <<'EOF'
-console=null androidboot.hardware=qcom androidboot.memcg=1 androidboot.usbcontroller=a600000.dwc3 loop.max_part=7 firmware_class.path=/vendor/firmware_mnt/image,/vendor/firmware,/vendor/firmware/cirrus,/vendor/firmware-modem/image iptable_raw.raw_before_defrag=1 ip6table_raw.raw_before_defrag=1 printk.devkmsg=on log_buf_len=1M clk_ignore_unused pd_ignore_unused regulator_ignore_unused androidboot.a52sxq.k612vb=1 androidboot.a73xq.k612phase=8 androidboot.aurora.version=1.2 androidboot.first_stage_console=2
+console=null androidboot.hardware=qcom androidboot.memcg=1 androidboot.usbcontroller=a600000.dwc3 loop.max_part=7 firmware_class.path=/vendor/firmware_mnt/image,/vendor/firmware,/vendor/firmware/cirrus,/vendor/firmware-modem/image iptable_raw.raw_before_defrag=1 ip6table_raw.raw_before_defrag=1 printk.devkmsg=on log_buf_len=1M clk_ignore_unused pd_ignore_unused regulator_ignore_unused androidboot.a52sxq.k612vb=1 androidboot.a73xq.k612phase=8 androidboot.aurora.version=1.3 androidboot.first_stage_console=2
 EOF
 
 # ---------------------------------------------------------------- 5. First-stage modules ramdisk fragment
@@ -430,9 +431,9 @@ if "qcom-cpufreq-hw.ko" not in seeds and "qcom-cpufreq-hw.ko" in relpath:
     else:
         seeds.append("qcom-cpufreq-hw.ko")
 
-# Proven A52s realboot tail of base first-stage (drivers612/suspend/audit-s68.tsv:90-91 + zram):
-#   eud.ko + phy-generic.ko (usb-nop-xceiv, fixes a600000.ssusb -517), reboot-reason, zram
-for extra in ("eud.ko", "phy-generic.ko", "qcom-reboot-reason.ko", "zsmalloc.ko", "zram.ko"):
+# Proven A52s realboot tail of base first-stage (drivers612/suspend/audit-s68.tsv:55,90-91 + zram):
+#   eud.ko + phy-generic.ko (usb-nop-xceiv, fixes a600000.ssusb -517), reboot-reason, rtc-pm8xxx, zram
+for extra in ("eud.ko", "phy-generic.ko", "qcom-reboot-reason.ko", "rtc-pm8xxx.ko", "zsmalloc.ko", "zram.ko"):
     if extra not in relpath:
         sys.exit(f"ERROR: required dist module missing: {extra}")
     if extra not in seeds and extra not in BLOCK:
@@ -772,6 +773,7 @@ for kind, fname in EXTRA_STAGES:
 
 assert "tz_log_dlkm.ko" not in seen, "FATAL: tz_log_dlkm.ko must NEVER be loaded on yupik"
 assert "phy-generic.ko" in seen, "FATAL: phy-generic.ko missing"
+assert "rtc-pm8xxx.ko" in seen, "FATAL: rtc-pm8xxx.ko missing"
 assert "qseecom_dlkm.ko" in seen, "FATAL: qseecom_dlkm.ko missing"
 assert "msm_drm.ko" in seen, "FATAL: msm_drm.ko missing"
 assert "qfprom-sys.ko" in seen, "FATAL: qfprom-sys.ko missing"

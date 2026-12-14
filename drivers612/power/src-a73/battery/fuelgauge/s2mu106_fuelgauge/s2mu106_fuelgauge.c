@@ -1812,6 +1812,9 @@ static int s2mu106_fg_get_property(struct power_supply *psy,
 		case SEC_BATTERY_CAPACITY_AGEDCELL:
 			val->intval = 0;
 			break;
+		case SEC_BATTERY_CAPACITY_RC0:
+			val->intval = 0;
+			break;
 		case SEC_BATTERY_CAPACITY_CYCLE:
 			val->intval = 0;
 			break;

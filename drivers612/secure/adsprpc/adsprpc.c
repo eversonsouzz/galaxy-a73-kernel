@@ -6125,7 +6125,7 @@ static int fastrpc_internal_control(struct fastrpc_file *fl,
 	switch (cp->req) {
 	case FASTRPC_CONTROL_LATENCY:
 		latency = cp->lp.enable == FASTRPC_LATENCY_CTRL_ENB ?
-			fl->apps->latency : PM_QOS_DEFAULT_VALUE;
+			fl->apps->latency : PM_QOS_RESUME_LATENCY_NO_CONSTRAINT;
 		VERIFY(err, latency != 0);
 		if (err) {
 			err = -EINVAL;
@@ -6138,7 +6138,7 @@ static int fastrpc_internal_control(struct fastrpc_file *fl,
 
 		for (ii = 0; ii < silver_core_count; ii++) {
 			cpu = me->silvercores.coreno[ii];
-			if (!fl->qos_request) {
+			if (!dev_pm_qos_request_active(&fl->dev_pm_qos_req[ii])) {
 				err = dev_pm_qos_add_request(
 						get_cpu_device(cpu),
 						&fl->dev_pm_qos_req[ii],

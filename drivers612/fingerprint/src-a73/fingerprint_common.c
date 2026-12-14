@@ -1,4 +1,9 @@
 #include "fingerprint_common.h"
+#include <linux/moduleparam.h>
+
+static bool fp_debug_timer;
+module_param(fp_debug_timer, bool, 0644);
+MODULE_PARM_DESC(fp_debug_timer, "enable 10s periodic fingerprint GPIO/LDO debug log timer (default 0)");
 
 void set_sensor_type(const int type_value, int *result)
 {
@@ -28,6 +33,8 @@ void set_sensor_type(const int type_value, int *result)
 
 void enable_fp_debug_timer(struct debug_logger *logger)
 {
+	if (!fp_debug_timer)
+		return;
 	mod_timer(&logger->dbg_timer, round_jiffies_up(jiffies + DEBUG_TIMER_SEC));
 }
 
