@@ -88,7 +88,77 @@
  
  #define MAX_PROP_SIZE			32
  #define NUM_LOG_PAGES			10
-@@ -1101,7 +1102,8 @@
+@@ -777,11 +778,14 @@
+ 		return 0;
+ }
+ 
++static DEFINE_SPINLOCK(icnss_smp2p_lock);
++
+ static int icnss_send_smp2p(struct icnss_priv *priv,
+ 			    enum icnss_smp2p_msg_id msg_id,
+ 			    enum smp2p_out_entry smp2p_entry)
+ {
+ 	unsigned int value = 0;
++	unsigned long flags;
+ 	int ret;
+ 
+ 	if (!priv || icnss_is_smp2p_valid(priv, smp2p_entry))
+@@ -789,11 +793,13 @@
+ 
+ 	/* No Need to check FW_DOWN for ICNSS_RESET_MSG */
+ 	if (msg_id == ICNSS_RESET_MSG) {
++		spin_lock_irqsave(&icnss_smp2p_lock, flags);
+ 		priv->smp2p_info[smp2p_entry].seq = 0;
+ 		ret = qcom_smem_state_update_bits(
+ 				priv->smp2p_info[smp2p_entry].smem_state,
+ 				ICNSS_SMEM_VALUE_MASK,
+ 				0);
++		spin_unlock_irqrestore(&icnss_smp2p_lock, flags);
+ 		if (ret)
+ 			icnss_pr_err("Error in SMP2P sent. ret: %d, %s\n",
+ 				     ret, icnss_smp2p_str[smp2p_entry]);
+@@ -808,22 +814,33 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	value |= priv->smp2p_info[smp2p_entry].seq++;
+-	value <<= ICNSS_SMEM_SEQ_NO_POS;
+-	value |= msg_id;
+-
+-	icnss_pr_smp2p("Sending SMP2P value: 0x%X, Ref count: %d\n", value,
+-			atomic_read(&priv->soc_wake_ref_count));
+-
+ 	if (msg_id == ICNSS_SOC_WAKE_REQ || msg_id == ICNSS_SOC_WAKE_REL) {
+ 		clear_bit(ICNSS_SOC_WAKE_DONE, &priv->state);
+ 		reinit_completion(&penv->smp2p_soc_wake_wait);
+ 	}
+ 
++	spin_lock_irqsave(&icnss_smp2p_lock, flags);
++	if (smp2p_entry == ICNSS_SMP2P_OUT_POWER_SAVE &&
++	    msg_id != ICNSS_TRIGGER_SSR &&
++	    test_bit(ICNSS_HOST_TRIGGERED_PDR, &priv->state)) {
++		spin_unlock_irqrestore(&icnss_smp2p_lock, flags);
++		icnss_pr_smp2p("Host triggered PDR in progress, ignoring SMP2P msg %d\n",
++			       msg_id);
++		return 0;
++	}
++
++	value |= priv->smp2p_info[smp2p_entry].seq++;
++	value <<= ICNSS_SMEM_SEQ_NO_POS;
++	value |= msg_id;
++
+ 	ret = qcom_smem_state_update_bits(
+ 			priv->smp2p_info[smp2p_entry].smem_state,
+ 			ICNSS_SMEM_VALUE_MASK,
+ 			value);
++	spin_unlock_irqrestore(&icnss_smp2p_lock, flags);
++
++	icnss_pr_smp2p("Sending SMP2P value: 0x%X, Ref count: %d\n", value,
++			atomic_read(&priv->soc_wake_ref_count));
+ 	if (ret) {
+ 		icnss_pr_smp2p("Error in SMP2P send ret: %d, %s\n", ret,
+ 			       icnss_smp2p_str[smp2p_entry]);
+@@ -1101,7 +1118,8 @@
  		goto qmi_send;
  
  	/* DTSI property use-nv-mac is used to force DMS MAC address for WLAN.
@@ -98,7 +168,7 @@
  	 */
  	if (priv->use_nv_mac) {
  		for (i = 0; i < ICNSS_DMS_QMI_CONNECTION_WAIT_RETRY; i++) {
-@@ -1114,9 +1116,8 @@
+@@ -1114,9 +1132,8 @@
  			msleep(ICNSS_DMS_QMI_CONNECTION_WAIT_MS);
  		}
  		if (!priv->dms.nv_mac_not_prov && !priv->dms.mac_valid) {
@@ -110,7 +180,7 @@
  		}
  	}
  qmi_send:
-@@ -1282,6 +1283,9 @@
+@@ -1282,9 +1299,13 @@
  	if (!priv)
  		return -ENODEV;
  
@@ -120,7 +190,11 @@
  	set_bit(ICNSS_WLFW_EXISTS, &priv->state);
  	clear_bit(ICNSS_FW_DOWN, &priv->state);
  	clear_bit(ICNSS_FW_READY, &priv->state);
-@@ -2781,12 +2785,19 @@
++	clear_bit(ICNSS_HOST_TRIGGERED_PDR, &priv->state);
+ 	priv->soc_wake_req_fail = 0;
+ 
+ 	if (priv->is_slate_rfa) {
+@@ -2781,12 +2802,19 @@
  	int ret;
  	struct icnss_priv *priv = icnss_get_plat_priv();
  
@@ -140,7 +214,30 @@
  }
  
  /**
-@@ -5541,9 +5552,17 @@
+@@ -3318,6 +3346,7 @@
+ 		icnss_update_shutdown_state_to_fw(priv, data);
+ 
+ 	set_bit(ICNSS_FW_DOWN, &priv->state);
++	clear_bit(ICNSS_HOST_TRIGGERED_PDR, &priv->state);
+ 	icnss_ignore_fw_timeout(true);
+ 
+ 	if (notif->crashed)
+@@ -5299,10 +5328,12 @@
+ 
+ 	if (priv->wpss_supported) {
+ 		icnss_pr_vdbg("Initiate Root PD restart");
++		set_bit(ICNSS_HOST_TRIGGERED_PDR, &priv->state);
++		smp_mb__after_atomic();
+ 		ret = icnss_send_smp2p(priv, ICNSS_TRIGGER_SSR,
+ 				       ICNSS_SMP2P_OUT_POWER_SAVE);
+-		if (!ret)
+-			set_bit(ICNSS_HOST_TRIGGERED_PDR, &priv->state);
++		if (ret)
++			clear_bit(ICNSS_HOST_TRIGGERED_PDR, &priv->state);
+ 		return ret;
+ 	}
+ 
+@@ -5541,9 +5572,17 @@
  		return;
  	}
  
@@ -158,7 +255,7 @@
  		return;
  	}
  
-@@ -5551,7 +5570,9 @@
+@@ -5551,7 +5590,9 @@
  	if (ret) {
  		icnss_pr_err("Failed to boot wpss rproc, ret: %d", ret);
  		rproc_put(priv->rproc);
@@ -168,7 +265,7 @@
  }
  
  static ssize_t wpss_boot_store(struct device *dev,
-@@ -6683,6 +6704,7 @@
+@@ -6683,6 +6724,7 @@
  	icnss_debugfs_create(priv);
  
  	icnss_sysfs_create(priv);
@@ -176,7 +273,7 @@
  
  	ret = device_init_wakeup(&priv->pdev->dev, true);
  	if (ret)
-@@ -6817,6 +6839,7 @@
+@@ -6817,6 +6859,7 @@
  
  	icnss_unregister_power_supply_notifier(penv);
  

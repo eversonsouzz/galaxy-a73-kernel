@@ -1250,7 +1250,7 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_NAME="${{ inputs.build_name }}"
-          BUILD_NAME="${BUILD_NAME:-aurora-v1.4}"
+          BUILD_NAME="${BUILD_NAME:-aurora-v1.4.1}"
           ./drivers612/realboot/twrp/mk-a73-phase1-zip.sh "$BUILD_NAME" "$PWD/out-a73-aurora"
 
       - name: Upload Aurora Kernel artifacts

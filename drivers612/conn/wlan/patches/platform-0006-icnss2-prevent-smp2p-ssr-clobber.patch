@@ -1,0 +1,122 @@
+Subject: [PATCH] icnss2: prevent legacy SMP2P power-save writes from clobbering TRIGGER_SSR
+
+With qcom,wlan-legacy-ipc-transport (WCN6750 on 5.4 WPSS firmware),
+icnss_prevent_l1()/icnss_allow_l1() and icnss_trigger_recovery() share
+the single 32-bit SMP2P register ICNSS_SMP2P_OUT_POWER_SAVE. When the
+driver triggers a Root PD restart (ICNSS_TRIGGER_SSR, msg_id 3), an
+in-flight icnss_allow_l1() (ICNSS_PCI_EP_POWER_SAVE_ENTER, msg_id 6)
+can overwrite SMEM microseconds later before WPSS services the IRQ,
+so WPSS never crashes/restarts and wlan stays stuck forever in
+is_driver_recovering=1 / HOST TRIGGERED PDR.
+
+Serialize SMP2P outbound updates with a spinlock, set
+ICNSS_HOST_TRIGGERED_PDR before sending ICNSS_TRIGGER_SSR, ignore
+non-SSR writes to ICNSS_SMP2P_OUT_POWER_SAVE while host-triggered PDR
+is pending, and clear ICNSS_HOST_TRIGGERED_PDR on WPSS shutdown/re-arrive.
+---
+ icnss2/main.c | 38 +++++++++++++++++++++++++++++---------
+ 1 file changed, 29 insertions(+), 9 deletions(-)
+
+--- a/icnss2/main.c
++++ b/icnss2/main.c
+@@ -778,11 +778,14 @@
+ 		return 0;
+ }
+ 
++static DEFINE_SPINLOCK(icnss_smp2p_lock);
++
+ static int icnss_send_smp2p(struct icnss_priv *priv,
+ 			    enum icnss_smp2p_msg_id msg_id,
+ 			    enum smp2p_out_entry smp2p_entry)
+ {
+ 	unsigned int value = 0;
++	unsigned long flags;
+ 	int ret;
+ 
+ 	if (!priv || icnss_is_smp2p_valid(priv, smp2p_entry))
+@@ -790,11 +793,13 @@
+ 
+ 	/* No Need to check FW_DOWN for ICNSS_RESET_MSG */
+ 	if (msg_id == ICNSS_RESET_MSG) {
++		spin_lock_irqsave(&icnss_smp2p_lock, flags);
+ 		priv->smp2p_info[smp2p_entry].seq = 0;
+ 		ret = qcom_smem_state_update_bits(
+ 				priv->smp2p_info[smp2p_entry].smem_state,
+ 				ICNSS_SMEM_VALUE_MASK,
+ 				0);
++		spin_unlock_irqrestore(&icnss_smp2p_lock, flags);
+ 		if (ret)
+ 			icnss_pr_err("Error in SMP2P sent. ret: %d, %s\n",
+ 				     ret, icnss_smp2p_str[smp2p_entry]);
+@@ -809,22 +814,33 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	value |= priv->smp2p_info[smp2p_entry].seq++;
+-	value <<= ICNSS_SMEM_SEQ_NO_POS;
+-	value |= msg_id;
+-
+-	icnss_pr_smp2p("Sending SMP2P value: 0x%X, Ref count: %d\n", value,
+-			atomic_read(&priv->soc_wake_ref_count));
+-
+ 	if (msg_id == ICNSS_SOC_WAKE_REQ || msg_id == ICNSS_SOC_WAKE_REL) {
+ 		clear_bit(ICNSS_SOC_WAKE_DONE, &priv->state);
+ 		reinit_completion(&penv->smp2p_soc_wake_wait);
+ 	}
+ 
++	spin_lock_irqsave(&icnss_smp2p_lock, flags);
++	if (smp2p_entry == ICNSS_SMP2P_OUT_POWER_SAVE &&
++	    msg_id != ICNSS_TRIGGER_SSR &&
++	    test_bit(ICNSS_HOST_TRIGGERED_PDR, &priv->state)) {
++		spin_unlock_irqrestore(&icnss_smp2p_lock, flags);
++		icnss_pr_smp2p("Host triggered PDR in progress, ignoring SMP2P msg %d\n",
++			       msg_id);
++		return 0;
++	}
++
++	value |= priv->smp2p_info[smp2p_entry].seq++;
++	value <<= ICNSS_SMEM_SEQ_NO_POS;
++	value |= msg_id;
++
+ 	ret = qcom_smem_state_update_bits(
+ 			priv->smp2p_info[smp2p_entry].smem_state,
+ 			ICNSS_SMEM_VALUE_MASK,
+ 			value);
++	spin_unlock_irqrestore(&icnss_smp2p_lock, flags);
++
++	icnss_pr_smp2p("Sending SMP2P value: 0x%X, Ref count: %d\n", value,
++			atomic_read(&priv->soc_wake_ref_count));
+ 	if (ret) {
+ 		icnss_pr_smp2p("Error in SMP2P send ret: %d, %s\n", ret,
+ 			       icnss_smp2p_str[smp2p_entry]);
+@@ -1289,6 +1305,7 @@
+ 	set_bit(ICNSS_WLFW_EXISTS, &priv->state);
+ 	clear_bit(ICNSS_FW_DOWN, &priv->state);
+ 	clear_bit(ICNSS_FW_READY, &priv->state);
++	clear_bit(ICNSS_HOST_TRIGGERED_PDR, &priv->state);
+ 	priv->soc_wake_req_fail = 0;
+ 
+ 	if (priv->is_slate_rfa) {
+@@ -3329,6 +3346,7 @@
+ 		icnss_update_shutdown_state_to_fw(priv, data);
+ 
+ 	set_bit(ICNSS_FW_DOWN, &priv->state);
++	clear_bit(ICNSS_HOST_TRIGGERED_PDR, &priv->state);
+ 	icnss_ignore_fw_timeout(true);
+ 
+ 	if (notif->crashed)
+@@ -5310,10 +5328,12 @@
+ 
+ 	if (priv->wpss_supported) {
+ 		icnss_pr_vdbg("Initiate Root PD restart");
++		set_bit(ICNSS_HOST_TRIGGERED_PDR, &priv->state);
++		smp_mb__after_atomic();
+ 		ret = icnss_send_smp2p(priv, ICNSS_TRIGGER_SSR,
+ 				       ICNSS_SMP2P_OUT_POWER_SAVE);
+-		if (!ret)
+-			set_bit(ICNSS_HOST_TRIGGERED_PDR, &priv->state);
++		if (ret)
++			clear_bit(ICNSS_HOST_TRIGGERED_PDR, &priv->state);
+ 		return ret;
+ 	}
+ 
