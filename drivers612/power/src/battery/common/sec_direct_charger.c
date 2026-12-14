@@ -632,7 +632,8 @@ static int sec_direct_chg_get_property(struct power_supply *psy,
 					charger->dc_err = false;
 			} else {
 				charger->dc_err = false;
-				charger->dc_retry_cnt = 0;
+				if (charger->direct_chg_mode == SEC_DIRECT_CHG_MODE_DIRECT_ON)
+					charger->dc_retry_cnt = 0;
 			}
 #ifdef CONFIG_IFPMIC_LIMITER
 			if (charger->charger_mode_main == SEC_BAT_CHG_MODE_BUCK_OFF_LINEAR_CHARGING) {

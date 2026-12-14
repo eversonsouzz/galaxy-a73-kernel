@@ -3223,7 +3223,8 @@ int sec_bat_get_temperature(struct device *dev, struct sec_bat_thm_info *info, i
 		}
 		break;
 	case SEC_BATTERY_THERMAL_SOURCE_CHG_ADC:
-		if (!psy_do_property(chg_name, get, POWER_SUPPLY_PROP_TEMP, value)) {
+		if (!psy_do_property(chg_name, get, POWER_SUPPLY_PROP_TEMP, value) &&
+				value.intval > 0) {
 			info->adc = value.intval;
 			sec_bat_convert_adc_to_val(value.intval, info->offset,
 					info->adc_table, info->adc_table_size, &temp);

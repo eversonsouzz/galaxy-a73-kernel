@@ -214,6 +214,7 @@
 			battery,dc_step_chg_charge_power = <0x55f0>;
 			battery,dc_step_chg_step = <0x3>;
 			battery,dc_step_chg_cond_vol = <0xf6e 0x1054 0x111c>;
+			battery,dc_step_chg_cond_v_margin = <0x32>;
 			battery,dc_step_chg_cond_iin = <0x7d0 0x6bd 0x0>;
 			battery,dc_step_chg_iin_check_cnt = <0x3>;
 			battery,dc_step_chg_cond_soc = <0x2d 0x3c 0x64>;
