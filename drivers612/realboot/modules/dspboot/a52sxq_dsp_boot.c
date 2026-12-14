@@ -433,6 +433,8 @@ static void rescan_fn(struct work_struct *w)
 #include <linux/namei.h>
 #include <linux/path.h>
 #include <linux/sysctl.h>
+#include <linux/sysfs.h>
+#include <linux/uidgid.h>
 #include "fs/proc/internal.h"
 static bool tunables = true;
 module_param(tunables, bool, 0444);
@@ -639,6 +641,56 @@ static int a52_sysctl_write(const char *path, const char *val)
 	return ret;
 }
 
+static void a52_sysfs_set_perms(struct kernfs_node *root, const char *path,
+				kuid_t uid, kgid_t gid, umode_t mode)
+{
+	struct kernfs_node *kn = a52_kn_lookup(root, path);
+	struct kernfs_node *parent;
+	struct kobject *kobj;
+	const struct attribute *attr;
+	int ret;
+
+	if (!kn)
+		return;
+	parent = a52_kn_parent(kn);
+	if (kernfs_type(kn) != KERNFS_FILE || !parent || !parent->priv || !kn->priv) {
+		kernfs_put(kn);
+		return;
+	}
+	kobj = kobject_get_unless_zero(parent->priv);
+	attr = kn->priv;
+	if (kobj && kobj->sd == parent) {
+		ret = sysfs_file_change_owner(kobj, attr->name, uid, gid);
+		if (ret)
+			pr_warn("a52sxq_dsp_boot: chown %s: %d\n", path, ret);
+		if (mode) {
+			ret = sysfs_chmod_file(kobj, attr, mode);
+			if (ret)
+				pr_warn("a52sxq_dsp_boot: chmod %s: %d\n", path, ret);
+		}
+	}
+	if (kobj)
+		kobject_put(kobj);
+	kernfs_put(kn);
+}
+
+/*
+ * ROM-agnostic Samsung HYPER / Perf HAL sysfs permissions (previously done by ROM init rc):
+ * - cpu7/core_ctl/max_cpus: system:root (0644) for HYPER CoreNumPrimeMax
+ * - bus_dcvs DDR gold-compute min/max_freq: root:system (0664) for HYPER DDRMinFreq/DDRMaxFreq
+ */
+static void a52_rom_compat_perms(struct kernfs_node *root)
+{
+	if (!root)
+		return;
+	a52_sysfs_set_perms(root, "/sys/devices/system/cpu/cpu7/core_ctl/max_cpus",
+			    KUIDT_INIT(1000), GLOBAL_ROOT_GID, 0);
+	a52_sysfs_set_perms(root, "/sys/devices/system/cpu/bus_dcvs/DDR/soc:qcom,memlat:ddr:gold-compute/min_freq",
+			    GLOBAL_ROOT_UID, KGIDT_INIT(1000), 0664);
+	a52_sysfs_set_perms(root, "/sys/devices/system/cpu/bus_dcvs/DDR/soc:qcom,memlat:ddr:gold-compute/max_freq",
+			    GLOBAL_ROOT_UID, KGIDT_INIT(1000), 0664);
+}
+
 static void tunables_write(void)
 {
 	struct kernfs_node *root = a52_sysfs_root();
@@ -676,6 +728,7 @@ static void tunables_write(void)
 			ok++;
 		}
 	}
+	a52_rom_compat_perms(root);
 	pr_info("a52sxq_dsp_boot: bus DCVS tunables %u/%zu applied (kernfs store, no VFS)\n", ok, ARRAY_SIZE(a52_tunables));
 }
 #endif
@@ -765,6 +818,9 @@ static void dspboot_work(struct work_struct *w)
 		if (!sysfs_create_file(d->kobj, &adsp_running_attr.attr))
 			d->adsp_file = true;
 		dev_info(d->dev, "adsp running: /sys/kernel/a52sxq_dsp/adsp_running\n");
+#ifdef A52_TUNABLES
+		a52_rom_compat_perms(a52_sysfs_root());
+#endif
 		if (hold_registered || rescan_after_adsp)
 			schedule_delayed_work(&hold_work, msecs_to_jiffies(hold_registered ? hold_release_ms : 0));
 		d->step = (cdsp && d->ph_cdsp) ? ST_CDSP : ST_DONE;

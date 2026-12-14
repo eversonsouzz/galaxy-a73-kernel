@@ -44,9 +44,11 @@
  * written value; every value is clamped before it is forwarded; module init never fails.
  */
 #define pr_fmt(fmt) "a52sxq_bwcompat: " fmt
+#include <linux/bits.h>
 #include <linux/cpufreq.h>
 #include <linux/device.h>
 #include <linux/sysctl.h>
+#include <linux/uidgid.h>
 #include <linux/workqueue.h>
 #include <linux/kernfs.h>
 #include <linux/kobject.h>
@@ -74,13 +76,22 @@ static inline struct kernfs_node *a52_kn_parent(struct kernfs_node *kn) { return
 static unsigned int groups = G_BW | G_SCHEDUTIL | G_SYSCTL | G_WALTFWD;
 module_param(groups, uint, 0444);
 MODULE_PARM_DESC(groups, "node groups to create: 1 bw_hwmon devfreq nodes, 2 schedutil hispeed files, 4 /proc/sys/kernel/sched_* (default 7)");
-static unsigned int forward = G_BW;
+static unsigned int forward = G_BW | G_SYSCTL;
 module_param(forward, uint, 0644);
-MODULE_PARM_DESC(forward, "forward writes: 1 bw nodes -> bus_dcvs bwmon (default), 4 sched_boost -> WALT sched_set_boost (default off)");
+MODULE_PARM_DESC(forward, "forward writes: 1 bw/latfloor nodes -> bus_dcvs (default), 4 sched_boost -> WALT sched_set_boost (default on)");
 
-#define NATTR 6
+#define NATTR 7
+enum {
+	BW_MIN_FREQ = 0,
+	BW_HYST_TRIG,
+	BW_HIST_MEM,
+	BW_HYST_LEN,
+	BW_SAMPLE_MS,
+	BW_IO_PCT,
+	BW_MAX_FREQ,
+};
 static const char *const bw_attr_names[NATTR] = {
-	"min_freq", "hyst_trigger_count", "hist_memory", "hyst_length", "sample_ms", "io_percent",
+	"min_freq", "hyst_trigger_count", "hist_memory", "hyst_length", "sample_ms", "io_percent", "max_freq",
 };
 
 struct bw_file {
@@ -92,9 +103,10 @@ struct bw_file {
 
 struct bw_node {
 	const char *name;		/* 5.4 device name */
-	const char *target;		/* 6.12 bwmon directory, relative to /sys */
+	const char *target;		/* 6.12 bus_dcvs directory, relative to /sys */
 	unsigned int width;		/* bus width (bytes) of the 5.4 OPP table */
-	unsigned int nattr;		/* how many of bw_attr_names (0 = min_freq) */
+	unsigned int attr_mask;		/* bitmask of BW_* attributes to create */
+	bool latfloor;			/* compute latfloor node (min_freq/max_freq, root:system 0664) */
 	struct platform_device *pdev;
 	struct kobject *devfreq, *dev, *hwmon;
 	bool link;
@@ -102,8 +114,28 @@ struct bw_node {
 };
 
 static struct bw_node bw_nodes[] = {
-	{ .name = "soc:qcom,cpu-cpu-llcc-bw", .target = "devices/system/cpu/bus_dcvs/LLCC/90b6400.qcom,bwmon-llcc", .width = 16, .nattr = 6 },
-	{ .name = "soc:qcom,cpu-llcc-ddr-bw", .target = "devices/system/cpu/bus_dcvs/DDR/9091000.qcom,bwmon-ddr", .width = 4, .nattr = 5 },
+	{
+		.name = "soc:qcom,cpu-cpu-llcc-bw",
+		.target = "devices/system/cpu/bus_dcvs/LLCC/90b6400.qcom,bwmon-llcc",
+		.width = 16,
+		.attr_mask = BIT(BW_MIN_FREQ) | BIT(BW_HYST_TRIG) | BIT(BW_HIST_MEM) |
+			     BIT(BW_HYST_LEN) | BIT(BW_SAMPLE_MS) | BIT(BW_IO_PCT),
+	},
+	{
+		.name = "soc:qcom,cpu-llcc-ddr-bw",
+		.target = "devices/system/cpu/bus_dcvs/DDR/9091000.qcom,bwmon-ddr",
+		.width = 4,
+		.attr_mask = BIT(BW_MIN_FREQ) | BIT(BW_HYST_TRIG) | BIT(BW_HIST_MEM) |
+			     BIT(BW_HYST_LEN) | BIT(BW_SAMPLE_MS),
+	},
+	{
+		/* 5.4 Samsung HYPER DDRMinFreq / DDRMaxFreq floor & ceiling -> 6.12 DDR gold-compute */
+		.name = "soc:qcom,cpu4-cpu-ddr-latfloor",
+		.target = "devices/system/cpu/bus_dcvs/DDR/soc:qcom,memlat:ddr:gold-compute",
+		.width = 4,
+		.attr_mask = BIT(BW_MIN_FREQ) | BIT(BW_MAX_FREQ),
+		.latfloor = true,
+	},
 };
 static struct kobject *devfreq_class_kobj;
 
@@ -190,8 +222,8 @@ static ssize_t bw_show(struct kobject *kobj, struct kobj_attribute *attr, char *
 
 /* what the bwmon store() of each attribute accepts (bwmon.c clamps as well; this is our own belt):
  * hyst_trigger_count / hist_memory / hyst_length 0..90, sample_ms 1..50, io_percent 1..400 */
-static const unsigned int bw_min[NATTR] = { 0, 0, 0, 0, 1, 1 };
-static const unsigned int bw_max[NATTR] = { 100000 /* MB/s */, 90, 90, 90, 50, 400 };
+static const unsigned int bw_min[NATTR] = { 0, 0, 0, 0, 1, 1, 0 };
+static const unsigned int bw_max[NATTR] = { 100000 /* MB/s */, 90, 90, 90, 50, 400, 100000 /* MB/s */ };
 
 static ssize_t bw_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t n)
 {
@@ -211,11 +243,18 @@ static ssize_t bw_store(struct kobject *kobj, struct kobj_attribute *attr, const
 	if (!(forward & G_BW))
 		return n;
 	out = v;
-	if (i == 0) {
-		/* MB/s -> kHz: MHz = MBps * 1.048576 / width, rounded to a MHz (v <= 100000: no overflow) */
-		u64 khz = div_u64((u64)v * 1048576ULL, f->node->width * 1000U);
+	if (i == BW_MIN_FREQ || i == BW_MAX_FREQ) {
+		if (i == BW_MAX_FREQ && v == 0) {
+			/* 0 on max_freq means unconstrained DDR ceiling (2092 MHz) */
+			out = 2092000U;
+		} else {
+			/* MB/s -> kHz: MHz = MBps * 1.048576 / width, rounded to a MHz (v <= 100000: no overflow) */
+			u64 khz = div_u64((u64)v * 1048576ULL, f->node->width * 1000U);
 
-		out = (unsigned int)div_u64(khz + 500, 1000) * 1000U;
+			out = (unsigned int)div_u64(khz + 500, 1000) * 1000U;
+			if (f->node->latfloor && out)
+				out = clamp(out, 200000U, 2092000U);
+		}
 	}
 	snprintf(path, sizeof(path), "%s/%s", f->node->target, attr->attr.name);
 	snprintf(val, sizeof(val), "%u", out);
@@ -261,21 +300,31 @@ static int bw_add(struct bw_node *b, struct device *soc)
 	b->dev = kobject_create_and_add(b->name, b->devfreq);
 	if (!b->dev)
 		return -ENOMEM;
-	b->hwmon = kobject_create_and_add("bw_hwmon", b->dev);
-	if (!b->hwmon)
-		return -ENOMEM;
-	for (i = 0; i < b->nattr; i++) {
+	if (b->attr_mask & ~(BIT(BW_MIN_FREQ) | BIT(BW_MAX_FREQ))) {
+		b->hwmon = kobject_create_and_add("bw_hwmon", b->dev);
+		if (!b->hwmon)
+			return -ENOMEM;
+	}
+	for (i = 0; i < NATTR; i++) {
 		struct bw_file *f = &b->f[i];
+		struct kobject *parent = (i == BW_MIN_FREQ || i == BW_MAX_FREQ) ? b->dev : b->hwmon;
 
+		if (!(b->attr_mask & BIT(i)))
+			continue;
 		f->node = b;
+		if (i == BW_MAX_FREQ)
+			f->last = 7980;		/* 2092 MHz DDR in 5.4 MB/s (width 4) */
 		sysfs_attr_init(&f->attr.attr);
 		f->attr.attr.name = bw_attr_names[i];
-		f->attr.attr.mode = 0644;
+		f->attr.attr.mode = b->latfloor ? 0664 : 0644;
 		f->attr.show = bw_show;
 		f->attr.store = bw_store;
-		ret = sysfs_create_file(i ? b->hwmon : b->dev, &f->attr.attr);
+		ret = sysfs_create_file(parent, &f->attr.attr);
 		if (ret)
 			return ret;
+		if (b->latfloor)
+			(void)sysfs_file_change_owner(b->dev, bw_attr_names[i],
+						      GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	}
 	if (devfreq_class_kobj && !sysfs_create_link(devfreq_class_kobj, b->dev, b->name))
 		b->link = true;
@@ -424,10 +473,16 @@ static int sc_handler(const struct ctl_table *table, int write, void *buffer, si
 	ret = proc_dointvec(&tmp, write, buffer, lenp, ppos);
 	if (ret || !write)
 		return ret;
+	if (idx == SC_BOOST) {
+		/* WALT sched_set_boost accepts 0 (clear), 1..3 (boost), -1..-3 (unboost) */
+		val = clamp(val, -3, 3);
+		sc_val[idx] = val;
+		if (forward & G_SYSCTL)
+			sc_forward_boost(val);
+		return 0;
+	}
 	val = clamp(val, 0, sc_max[idx]);
 	sc_val[idx] = val;
-	if (idx == SC_BOOST && (forward & G_SYSCTL) && val <= 2)
-		sc_forward_boost(val);
 	return 0;
 }
 
