@@ -1,3 +1,7 @@
+# Project discontinued here. To continue using Aurora Kernel for Galaxy A73 5G, check out [Aurora-Kernel](https://github.com/eversonsouzz/Aurora-Kernel).
+
+---
+
 # Aurora Kernel GKI — Samsung Galaxy A73 5G (`a73xq`)
 
 <p align="center">
